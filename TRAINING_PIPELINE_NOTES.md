@@ -69,3 +69,46 @@ Pretrain → SFT/LoRA → DPO → PPO/GRPO → Agentic RL
 
 - 训练阶段越靠后，学习率越低（Pretrain `5e-4` → SFT `1e-5` → DPO `4e-8`），因为越靠后越是在"精修"已具备能力的模型，过大学习率会破坏前面阶段学到的知识。
 - 词表在整条链路开始前就已固定，不属于"每次训练都要跑"的步骤。
+
+## 附录：推理加速——投机采样（Speculative Decoding）
+
+MiniMind 当前的 [`generate()`](model/model_minimind.py:249) 是标准逐 token 自回归解码：每次前向只产出 1 个 token，生成 N 个 token 需要串行跑 N 次前向，是典型的内存带宽瓶颈（算力没跑满，时间花在搬运权重上）。投机采样是一种**无损**的加速方案：
+
+1. **草稿**：用更小更快的 draft 模型一次性自回归生成 k 个候选 token。
+2. **验证**：把这 k 个草稿 token 一起喂给大模型（target），一次前向并行算出每个位置的真实分布。
+3. **接受/拒绝**：从左到右比较，用基于概率比值的接受准则逐个判断；一旦某位置被拒绝，丢弃其后所有草稿 token，改用大模型该位置的分布重新采样，本轮结束。
+
+关键性质：最终输出分布与直接用大模型采样**完全等价**，不是近似降质方案。加速收益来自大模型一次前向能"顺带"验证多个位置，平均下来每次前向净产出 token 数 > 1。
+
+若要给本仓库加投机采样，可考虑：用更小的 MiniMind checkpoint（如 `minimind2-small` 26M）作为 draft、`minimind2` 104M 作为 target；或用同一模型的浅层 early-exit 做自投机（self-speculative）。
+
+## 附录：如何计算模型参数量
+
+**代码直接数（最准确）：**
+
+```python
+total = sum(p.numel() for p in model.parameters())
+trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+```
+
+**手动推导公式**（以 [model/model_minimind.py](model/model_minimind.py) 的 Decoder-only 结构为例）：
+
+| 部分 | 公式 |
+|---|---|
+| Embedding | `vocab_size × hidden_size` |
+| 每层 Attention（GQA） | `q_proj + k_proj + v_proj + o_proj`，其中 k/v 的输出维度按 `num_kv_heads × head_dim` 算，比标准 MHA 更小 |
+| 每层 FFN（SwiGLU） | `gate_proj + up_proj + down_proj` ≈ `3 × hidden_size × intermediate_size` |
+| LayerNorm/RMSNorm | 每个仅 `hidden_size` 个参数，相比前两项可忽略 |
+| lm_head | 若与 Embedding **权重共享**（本仓库 `embed_tokens.weight = lm_head.weight`），不重复计算 |
+
+`总参数 ≈ Embedding + num_layers × (Attention_per_layer + FFN_per_layer)`
+
+**用 MiniMind 默认配置验证**（`hidden_size=768, num_layers=8, vocab_size=6400, num_heads=8, num_kv_heads=4, intermediate_size≈2432`）：
+
+- Embedding（共享）：`6400×768 ≈ 491万`
+- 单层 Attention：`768×768 + 768×384×2 + 768×768 ≈ 177万`
+- 单层 FFN：`3×768×2432 ≈ 560万`
+- 8 层合计：`8×(177万+560万) ≈ 5900万`
+- **总计 ≈ 6390万 ≈ 64M**，与 README 中 `minimind-3: 64M` 吻合。
+
+**MoE 场景**需区分总参数量与激活参数量：FFN 部分按 `num_experts` 份计算得到总参数量（决定显存/文件大小），但每个 token 只激活 `num_experts_per_tok` 个专家，激活参数量才决定实际计算量。这正是 README 中 `minimind-3-moe: 198M / A64M` 的含义——总参数 198M，每次前向实际激活约 64M。
